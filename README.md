@@ -83,3 +83,11 @@ pio device monitor
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
+
+## Legal Notice
+
+This project is intended strictly for **educational, research, and privacy-awareness purposes**.
+
+Air Ticker operates purely as a passive radio receiver for unencrypted 802.11 Probe Request SSID broadcasts—it does not connect to networks, inject or modify frames, perform active scanning, or record MAC addresses, payloads, or user traffic.
+
+Before building or operating this device, **you are solely responsible for ensuring compliance with all applicable local, national, and regional laws and regulations**, including telecommunications, radio-monitoring, and data-protection/privacy laws (such as GDPR in the EU). The authors and contributors assume no liability for any misuse or unlawful operation of this software or hardware.
