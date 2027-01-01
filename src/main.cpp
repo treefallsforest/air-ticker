@@ -63,6 +63,8 @@
 
 // Näytön rullausnopeus (pienempi arvo = nopeampi rullaus, ms per askel)
 #define SCROLL_SPEED_MS     35
+// Erotin SSID-nimien välissä LED-näytöllä (kaksi välilyöntiä)
+#define DISPLAY_SSID_GAP    "  "
 // Suurin ikä (ms), jonka sisällä havaittu uusi SSID voidaan näyttää näytöllä (1 tunti)
 #define MAX_DISPLAY_AGE_MS  (60ULL * 60ULL * 1000ULL)
 // Kiinteä näytön kirkkaus (0 = himmein, 15 = kirkkain)
@@ -71,14 +73,18 @@
 // Kanavahyppelyn viive per kanava (ms)
 #define CHANNEL_HOP_MS      250
 
-// LittleFS-tietokantatiedosto
+// LittleFS-tietokantatiedosto ja minimivapaa tila kirjoitukselle (tavua)
 #define DB_FILE_PATH        "/ssids.csv"
+#define FS_MIN_FREE_BYTES   512
 
 // FreeRTOS-jonon koko Wi-Fi-callbackin ja loop()-funktion välillä
 #define PROBE_QUEUE_LEN     64
 
 // Suurin muistissa pidettävä näyttämättömien SSID:iden määrä (suojaa RAM:ia)
 #define MAX_UNREAD_QUEUE    256
+
+// Suurin muistissa pidettävien hashien määrä (suojaa RAM/PSRAM:ia flood-tilanteessa)
+#define MAX_SEEN_HASHES     50000
 
 // ============================================================================
 // 3. SKANNATTAVAT WI-FI-KANAVAT (2.4 GHz + 5 GHz ESP32-C5:llä)
@@ -137,9 +143,13 @@ std::deque<UnreadSsid> recentUnreadQueue;
 bool displayActive = false;
 std::string activeScrollText;
 
+// Järjestelmän alustustilat (virheensietoisuus)
+bool fsReady   = false;
+bool wifiReady = false;
+
 // Ajastimet
-unsigned long lastChannelHopMs = 0;
-size_t currentChannelIdx       = 0;
+uint64_t lastChannelHopMs = 0;
+size_t currentChannelIdx  = 0;
 
 // Serial-komentopuskuri
 String serialCmdBuffer;
@@ -163,6 +173,105 @@ static uint64_t hashSsid64(const char* str, size_t len) {
 
 static uint64_t hashSsid64(const std::string& s) {
     return hashSsid64(s.c_str(), s.size());
+}
+
+/**
+ * Muuntaa UTF-8-merkkijonon MAX7219-näytölle sopivaan 7-bit ASCII-muotoon.
+ * Esim. Ä/Å -> A, ä/å -> a, Ö -> O, ö -> o, Ü -> U, ’ -> ', – -> -.
+ * Tuntemattomat ei-ASCII-merkit (kuten emojit) ohitetaan siististi.
+ */
+static std::string toDisplayAscii(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+
+    const size_t n = input.size();
+    for (size_t i = 0; i < n; ) {
+        const uint8_t b0 = static_cast<uint8_t>(input[i]);
+
+        // Normaali tulostettava 7-bit ASCII
+        if (b0 >= 0x20 && b0 <= 0x7E) {
+            out += static_cast<char>(b0);
+            ++i;
+            continue;
+        }
+
+        // 2-tavuinen UTF-8 (esim. pohjoismaiset ja eurooppalaiset kirjaimet)
+        if ((b0 & 0xE0) == 0xC0 && (i + 1) < n) {
+            const uint8_t b1 = static_cast<uint8_t>(input[i + 1]);
+            if ((b1 & 0xC0) == 0x80) {
+                if (b0 == 0xC2) {
+                    if (b1 == 0xA0) out += ' '; // Non-breaking space
+                } else if (b0 == 0xC3) {
+                    switch (b1) {
+                        case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: out += 'A'; break; // ÀÁÂÃÄÅ
+                        case 0x86: out += "AE"; break; // Æ
+                        case 0x87: out += 'C'; break;  // Ç
+                        case 0x88: case 0x89: case 0x8A: case 0x8B: out += 'E'; break; // ÈÉÊË
+                        case 0x8C: case 0x8D: case 0x8E: case 0x8F: out += 'I'; break; // ÌÍÎÏ
+                        case 0x90: out += 'D'; break;  // Ð
+                        case 0x91: out += 'N'; break;  // Ñ
+                        case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x98: out += 'O'; break; // ÒÓÔÕÖØ
+                        case 0x99: case 0x9A: case 0x9B: case 0x9C: out += 'U'; break; // ÙÚÛÜ
+                        case 0x9D: out += 'Y'; break;  // Ý
+                        case 0x9F: out += "ss"; break; // ß
+                        case 0xA0: case 0xA1: case 0xA2: case 0xA3: case 0xA4: case 0xA5: out += 'a'; break; // àáâãäå
+                        case 0xA6: out += "ae"; break; // æ
+                        case 0xA7: out += 'c'; break;  // ç
+                        case 0xA8: case 0xA9: case 0xAA: case 0xAB: out += 'e'; break; // èéêë
+                        case 0xAC: case 0xAD: case 0xAE: case 0xAF: out += 'i'; break; // ìíîï
+                        case 0xB0: out += 'd'; break;  // ð
+                        case 0xB1: out += 'n'; break;  // ñ
+                        case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB8: out += 'o'; break; // òóôõöø
+                        case 0xB9: case 0xBA: case 0xBB: case 0xBC: out += 'u'; break; // ùúûü
+                        case 0xBD: case 0xBF: out += 'y'; break; // ýÿ
+                        default: break;
+                    }
+                } else if (b0 == 0xC4) {
+                    if (b1 == 0x8C) out += 'C';      // Č
+                    else if (b1 == 0x8D) out += 'c'; // č
+                } else if (b0 == 0xC5) {
+                    if (b1 == 0xA0) out += 'S';      // Š
+                    else if (b1 == 0xA1) out += 's'; // š
+                    else if (b1 == 0xBD) out += 'Z'; // Ž
+                    else if (b1 == 0xBE) out += 'z'; // ž
+                }
+                i += 2;
+                continue;
+            }
+        }
+
+        // 3-tavuinen UTF-8 (esim. iPhone-hotspotin kaareva heittomerkki ’ tai ajatusviivat –/—)
+        if ((b0 & 0xF0) == 0xE0 && (i + 2) < n) {
+            const uint8_t b1 = static_cast<uint8_t>(input[i + 1]);
+            const uint8_t b2 = static_cast<uint8_t>(input[i + 2]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+                if (b0 == 0xE2 && b1 == 0x80) {
+                    if (b2 == 0x98 || b2 == 0x99) out += '\'';      // ‘ ’
+                    else if (b2 == 0x9C || b2 == 0x9D) out += '"';  // “ ”
+                    else if (b2 == 0x93 || b2 == 0x94) out += '-';  // – —
+                }
+                i += 3;
+                continue;
+            }
+        }
+
+        // 4-tavuinen UTF-8 (esim. emojit) -> ohita siististi
+        if ((b0 & 0xF8) == 0xF0 && (i + 3) < n) {
+            i += 4;
+            continue;
+        }
+
+        // Yksittäinen tuntematon/virheellinen tavu -> ohita
+        ++i;
+    }
+
+    // Poista mahdolliset alku- ja loppuvälilyönnit
+    size_t start = out.find_first_not_of(' ');
+    if (start == std::string::npos) {
+        return "";
+    }
+    size_t end = out.find_last_not_of(' ');
+    return out.substr(start, end - start + 1);
 }
 
 /**
@@ -256,11 +365,16 @@ static std::string unescapeCsvField(const std::string& field) {
  * Varmistaa, että tietokantatiedosto on olemassa ja sisältää CSV-otsikkorivin.
  */
 static void ensureDatabaseFile() {
+    if (!fsReady) {
+        return;
+    }
     if (!LittleFS.exists(DB_FILE_PATH)) {
         File f = LittleFS.open(DB_FILE_PATH, FILE_WRITE);
         if (f) {
             f.println("timestamp,ssid");
             f.close();
+        } else {
+            Serial.println("[FS] Virhe: tietokantatiedoston luonti epaonnistui.");
         }
     }
 }
@@ -271,6 +385,9 @@ static void ensureDatabaseFile() {
  */
 static void loadDatabaseToMemory() {
     seenSsidHashes.clear();
+    if (!fsReady) {
+        return;
+    }
     ensureDatabaseFile();
 
     File f = LittleFS.open(DB_FILE_PATH, FILE_READ);
@@ -284,7 +401,10 @@ static void loadDatabaseToMemory() {
 
     while (f.available()) {
         String line = f.readStringUntil('\n');
-        line.trim();
+        // Poista vain rivinvaihtomerkit (\r), säilytä mahdolliset SSID:n välilyönnit
+        while (line.length() > 0 && (line[line.length() - 1] == '\r' || line[line.length() - 1] == '\n')) {
+            line.remove(line.length() - 1);
+        }
         if (line.length() == 0) {
             continue;
         }
@@ -302,7 +422,7 @@ static void loadDatabaseToMemory() {
 
         std::string rawSsid(line.c_str() + commaIdx + 1);
         std::string ssid = unescapeCsvField(rawSsid);
-        if (!ssid.empty()) {
+        if (!ssid.empty() && seenSsidHashes.size() < MAX_SEEN_HASHES) {
             seenSsidHashes.insert(hashSsid64(ssid));
             ++loadedCount;
         }
@@ -316,6 +436,18 @@ static void loadDatabaseToMemory() {
  * Tallentaa yhden uuden rivin (VAIN aikaleima ja SSID) LittleFS-tiedoston loppuun.
  */
 static bool appendSsidToDatabase(const std::string& timestamp, const std::string& ssid) {
+    if (!fsReady) {
+        return false;
+    }
+
+    // Tarkista, että LittleFS:ssä on riittävästi tilaa uuden rivin kirjoitukseen
+    size_t totalBytes = LittleFS.totalBytes();
+    size_t usedBytes  = LittleFS.usedBytes();
+    if (totalBytes <= usedBytes || (totalBytes - usedBytes) < FS_MIN_FREE_BYTES) {
+        Serial.println("[FS] Varoitus: LittleFS-muisti taynna, rivia ei tallennettu.");
+        return false;
+    }
+
     File f = LittleFS.open(DB_FILE_PATH, FILE_APPEND);
     if (!f) {
         Serial.println("[FS] Virhe: tiedostoon kirjoitus epaonnistui.");
@@ -323,17 +455,21 @@ static bool appendSsidToDatabase(const std::string& timestamp, const std::string
     }
 
     std::string csvSsid = escapeCsvField(ssid);
-    f.print(timestamp.c_str());
-    f.print(',');
-    f.println(csvSsid.c_str());
+    size_t written = f.print(timestamp.c_str());
+    written += f.print(',');
+    written += f.println(csvSsid.c_str());
     f.close();
-    return true;
+    return written > 0;
 }
 
 /**
  * Tulostaa koko LittleFS-tietokannan CSV-muodossa Serial Monitoriin.
  */
 static void dumpDatabaseToSerial() {
+    if (!fsReady) {
+        Serial.println("[FS] Virhe: LittleFS ei ole kaytossa.");
+        return;
+    }
     ensureDatabaseFile();
     File f = LittleFS.open(DB_FILE_PATH, FILE_READ);
     if (!f) {
@@ -342,8 +478,12 @@ static void dumpDatabaseToSerial() {
     }
 
     Serial.println("--- BEGIN CSV DUMP ---");
+    uint8_t buf[128];
     while (f.available()) {
-        Serial.write(f.read());
+        size_t n = f.read(buf, sizeof(buf));
+        if (n > 0) {
+            Serial.write(buf, n);
+        }
     }
     Serial.println("--- END CSV DUMP ---");
     f.close();
@@ -372,10 +512,14 @@ static void clearAllData() {
     }
 
     // Korvaa LittleFS-tiedosto tyhjällä otsikkorivillä
-    File f = LittleFS.open(DB_FILE_PATH, FILE_WRITE);
-    if (f) {
-        f.println("timestamp,ssid");
-        f.close();
+    if (fsReady) {
+        File f = LittleFS.open(DB_FILE_PATH, FILE_WRITE);
+        if (f) {
+            f.println("timestamp,ssid");
+            f.close();
+        } else {
+            Serial.println("[FS] Virhe: tietokantatiedoston tyhjennys epaonnistui.");
+        }
     }
 
     Serial.println("[SYS] Tietokanta, RAM-hajautustaulukko ja nayttojono tyhjennetty.");
@@ -397,6 +541,12 @@ static void wifiPromiscuousCallback(void* buf, wifi_promiscuous_pkt_type_t type)
     }
 
     const wifi_promiscuous_pkt_t* pkt = static_cast<const wifi_promiscuous_pkt_t*>(buf);
+
+    // Hylkää CRC-/PHY-virheelliset paketit (rx_state != 0), jotta kohinasta ei tule roskanimiä
+    if (pkt->rx_ctrl.rx_state != 0) {
+        return;
+    }
+
     const uint8_t* payload = pkt->payload;
     const uint16_t sigLen  = pkt->rx_ctrl.sig_len;
 
@@ -466,51 +616,91 @@ static void wifiPromiscuousCallback(void* buf, wifi_promiscuous_pkt_type_t type)
 
 /**
  * Alustaa ESP32-C5 Wi-Fi-radion passiiviseen promiscuous-tilaan (2.4 GHz + 5 GHz).
+ * Virheensietoinen: ei kaada laitetta abort()-kutsulla, jos yksittäinen vaihe palauttaa virheen.
  */
-static void initWifiSniffer() {
+static bool initWifiSniffer() {
     // NVS tarvitaan Wi-Fi-ajurin alustukseen
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         nvs_flash_erase();
-        nvs_flash_init();
+        ret = nvs_flash_init();
+    }
+    if (ret != ESP_OK) {
+        Serial.printf("[WIFI] NVS-alustus epaonnistui (0x%x)\n", ret);
+        return false;
     }
 
-    esp_netif_init();
-    esp_event_loop_create_default();
+    ret = esp_netif_init();
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+        Serial.printf("[WIFI] esp_netif_init epaonnistui (0x%x)\n", ret);
+        return false;
+    }
+
+    ret = esp_event_loop_create_default();
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE) {
+        Serial.printf("[WIFI] event_loop epaonnistui (0x%x)\n", ret);
+        return false;
+    }
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ret = esp_wifi_init(&cfg);
+    if (ret != ESP_OK) {
+        Serial.printf("[WIFI] esp_wifi_init epaonnistui (0x%x)\n", ret);
+        return false;
+    }
+
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    ret = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (ret != ESP_OK) {
+        Serial.printf("[WIFI] esp_wifi_set_mode epaonnistui (0x%x)\n", ret);
+        return false;
+    }
 
 #if defined(CONFIG_SOC_WIFI_SUPPORT_5G) && CONFIG_SOC_WIFI_SUPPORT_5G
     // ESP32-C5: salli sekä 2.4 GHz että 5 GHz kanavahyppely
-    ESP_ERROR_CHECK(esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO));
-    Serial.println("[WIFI] Dual-band (2.4 GHz + 5 GHz) tila kaytossa.");
+    ret = esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO);
+    if (ret == ESP_OK) {
+        Serial.println("[WIFI] Dual-band (2.4 GHz + 5 GHz) tila kaytossa.");
+    } else {
+        Serial.printf("[WIFI] Varoitus: 5 GHz band_mode epaonnistui (0x%x), jatketaan 2.4 GHz:lla.\n", ret);
+    }
 #else
     Serial.println("[WIFI] 2.4 GHz tila kaytossa.");
 #endif
 
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE)); // Virransäästö pois parempaa kuuntelua varten
+    ret = esp_wifi_start();
+    if (ret != ESP_OK) {
+        Serial.printf("[WIFI] esp_wifi_start epaonnistui (0x%x)\n", ret);
+        return false;
+    }
+
+    esp_wifi_set_ps(WIFI_PS_NONE); // Virransäästö pois parempaa kuuntelua varten
 
     // Suodata laitteistotasolla vain Management-kehykset
     wifi_promiscuous_filter_t filter = {
         .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT
     };
-    ESP_ERROR_CHECK(esp_wifi_set_promiscuous_filter(&filter));
-    ESP_ERROR_CHECK(esp_wifi_set_promiscuous_rx_cb(&wifiPromiscuousCallback));
-    ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
+    esp_wifi_set_promiscuous_filter(&filter);
+    esp_wifi_set_promiscuous_rx_cb(&wifiPromiscuousCallback);
+    ret = esp_wifi_set_promiscuous(true);
+    if (ret != ESP_OK) {
+        Serial.printf("[WIFI] Promiscuous-tilan kaynnistys epaonnistui (0x%x)\n", ret);
+        return false;
+    }
 
-    // Aseta aloituskanaava
+    // Aseta aloituskanava
     esp_wifi_set_channel(SCAN_CHANNELS[0], WIFI_SECOND_CHAN_NONE);
+    return true;
 }
 
 /**
  * Vaihtaa seuraavalle skannattavalle kanavalle säännöllisin väliajoin.
  */
 static void handleChannelHopping() {
-    unsigned long now = millis();
+    if (!wifiReady) {
+        return;
+    }
+    uint64_t now = getUptimeMs();
     if (now - lastChannelHopMs >= CHANNEL_HOP_MS) {
         lastChannelHopMs = now;
         currentChannelIdx = (currentChannelIdx + 1) % NUM_SCAN_CHANNELS;
@@ -541,24 +731,30 @@ static void pruneExpiredUnread() {
 }
 
 /**
- * Hakee seuraavan näytettävän uuden SSID:n prioriteettijärjestyksessä:
+ * Hakee seuraavan näytettävän uuden SSID:n ASCII-muodossa prioriteettijärjestyksessä:
  * 1. Livenä juuri löytyneet (liveQueue) -> aina ensin.
  * 2. Muistissa olevat alle 1h vanhat näyttämättömät (recentUnreadQueue) -> uusimmasta vanhimpaan.
+ * Ohittaa automaattisesti SSID:t, joista ei jää tulostettavia ASCII-merkkejä (esim. pelkät emojit).
  * Palauttaa true, jos näytettävä SSID löytyi.
  */
-static bool popNextDisplaySsid(std::string& outSsid) {
+static bool popNextDisplaySsid(std::string& outAsciiSsid) {
     pruneExpiredUnread();
 
-    if (!liveQueue.empty()) {
-        outSsid = liveQueue.front().ssid;
-        liveQueue.pop_front();
-        return true;
-    }
+    while (!liveQueue.empty() || !recentUnreadQueue.empty()) {
+        std::string raw;
+        if (!liveQueue.empty()) {
+            raw = liveQueue.front().ssid;
+            liveQueue.pop_front();
+        } else {
+            raw = recentUnreadQueue.back().ssid;
+            recentUnreadQueue.pop_back(); // Uusimmasta vanhimpaan
+        }
 
-    if (!recentUnreadQueue.empty()) {
-        outSsid = recentUnreadQueue.back().ssid;
-        recentUnreadQueue.pop_back(); // Uusimmasta vanhimpaan
-        return true;
+        std::string ascii = toDisplayAscii(raw);
+        if (!ascii.empty()) {
+            outAsciiSsid = ascii;
+            return true;
+        }
     }
 
     return false;
@@ -566,6 +762,8 @@ static bool popNextDisplaySsid(std::string& outSsid) {
 
 /**
  * Käynnistää seuraavan uuden SSID-nimen rullauksen näytöllä.
+ * Lisää jokaisen SSID:n perään kaksi välilyöntiä (DISPLAY_SSID_GAP), jotta
+ * peräkkäiset nimet erottuvat selkeästi toisistaan.
  * Palauttaa true, jos näytettävää oli ja rullaus käynnistyi.
  */
 static bool startNextDisplayScroll() {
@@ -574,16 +772,18 @@ static bool startNextDisplayScroll() {
         return false;
     }
 
-    activeScrollText = nextSsid;
+    // Lisää kaksi välilyöntiä perään selkeäksi erottimeksi seuraavaan SSID:hen
+    activeScrollText = nextSsid + DISPLAY_SSID_GAP;
 
     if (!displayActive) {
-        // Herätä näyttö virransäästöstä ja aseta määritelty kirkkaus
+        // Herätä näyttö virransäästöstä ja aseta määritelty kirkkaus (0-15)
+        const uint8_t clampedBrightness = (DISPLAY_BRIGHTNESS > 15) ? 15 : DISPLAY_BRIGHTNESS;
         display.displayShutdown(false);
-        display.setIntensity(DISPLAY_BRIGHTNESS);
+        display.setIntensity(clampedBrightness);
         displayActive = true;
     }
 
-    // Rullaa pelkkä SSID-nimi oikealta vasemmalle ilman taukoa tai lisätekstejä
+    // Rullaa pelkkä ASCII-muunnettu SSID-nimi + 2 välilyöntiä oikealta vasemmalle
     display.displayScroll(activeScrollText.c_str(), PA_LEFT, PA_SCROLL_LEFT, SCROLL_SPEED_MS);
     return true;
 }
@@ -623,13 +823,22 @@ static void handleDisplayAndPir() {
  * Tarkistaa O(1)-ajassa RAM-hajautustaulukosta, onko SSID uusi.
  */
 static void processProbeQueue() {
+    if (probeQueue == nullptr) {
+        return;
+    }
+
     ProbeEvent ev;
     // Käsittele korkeintaan muutama paketti per loop-kierros, jotta näyttöanimaatio pysyy sulavana
     int processed = 0;
     while (processed < 10 && xQueueReceive(probeQueue, &ev, 0) == pdTRUE) {
         ++processed;
 
+        ev.ssid[sizeof(ev.ssid) - 1] = '\0'; // Varmista null-terminointi
         std::string ssid(ev.ssid);
+        if (ssid.empty()) {
+            continue;
+        }
+
         uint64_t h = hashSsid64(ssid);
 
         // O(1) tarkistus RAM/PSRAM-muistista ilman levylukua
@@ -637,8 +846,10 @@ static void processProbeQueue() {
             continue; // Jo aiemmin nähty SSID
         }
 
-        // Uusi SSID löytyi!
-        seenSsidHashes.insert(h);
+        // Uusi SSID löytyi! (Rajoita hash-taulukon maksimikokoa OOM-suojaksi)
+        if (seenSsidHashes.size() < MAX_SEEN_HASHES) {
+            seenSsidHashes.insert(h);
+        }
         std::string ts = getTimestampString();
 
         // 1. Tallenna LittleFS-muistiin (VAIN aikaleima ja SSID)
@@ -707,16 +918,18 @@ void setup() {
     pinMode(PIN_PIR_OUT, INPUT);
 
     // 2. Alusta MAX7219-näyttö ja sammuta se heti virransäästötilaan
+    const uint8_t clampedBrightness = (DISPLAY_BRIGHTNESS > 15) ? 15 : DISPLAY_BRIGHTNESS;
     display.begin();
-    display.setIntensity(DISPLAY_BRIGHTNESS);
+    display.setIntensity(clampedBrightness);
     display.setPause(0); // Jatkuva rullaus ilman pysähdystä SSID-nimien välissä
     display.displayClear();
     display.displayShutdown(true);
     displayActive = false;
 
     // 3. Alusta LittleFS ja lataa aiemmat SSID-tiivisteet muistiin
-    if (!LittleFS.begin(true)) {
-        Serial.println("[FS] LittleFS-alustus epaonnistui!");
+    fsReady = LittleFS.begin(true);
+    if (!fsReady) {
+        Serial.println("[FS] LittleFS-alustus epaonnistui! Jatketaan vain RAM-muistilla.");
     } else {
         loadDatabaseToMemory();
     }
@@ -728,7 +941,10 @@ void setup() {
     }
 
     // 5. Käynnistä passiivinen Wi-Fi-kuuntelu (2.4 GHz + 5 GHz)
-    initWifiSniffer();
+    wifiReady = initWifiSniffer();
+    if (!wifiReady) {
+        Serial.println("[WIFI] Wi-Fi-skannerin kaynnistys epaonnistui!");
+    }
 
     Serial.println("[SYS] Valmis! Komennot Serial Monitorissa: dump | clear");
 }
