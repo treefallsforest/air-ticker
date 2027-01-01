@@ -79,3 +79,7 @@ pio run --target upload
 # Open Serial Monitor (115200 baud)
 pio device monitor
 ```
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
